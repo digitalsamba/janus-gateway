@@ -700,7 +700,10 @@
  * decides to follow up on the transfer request, and they're already in
  * a call (e.g., with the transferor), then they must use a different
  * handle for the purpose, e.g., via a helper as described in the
- * \ref sipmc section.
+ * \ref sipmc section. Notice that a REFER for a call on a \c helper is
+ * received on the SIP stack of its \c master : if the \c master goes away,
+ * any such transfer that wasn't followed up on yet is dropped as well, and
+ * a \c decline with its \c refer_id will return an error.
  *
  * The transfer target will receive the call exactly as previously discussed,
  * with the difference that it may or may not include a \c referred_by
@@ -757,12 +760,13 @@
  * (results are provided in events), while they're synchronous when sent
  * using the Admin API instead.
  *
- * Notice that, in general, all users can create and manage forwarders.
- * If you want to limit this functionality (and you probably do), you can
- * configure an admin \c admin_key in the plugin settings. When configured,
- * all RTP forwarding requests \b MUST include the correct \c admin_key
- * value in an "admin_key" property, independently of whether Janus or
- * Admin API are used for the request. An invalud or missing \c admin_key
+ * Notice that, in general, all users can create and manage forwarders
+ * or recordings. If you want to limit this functionality (and you
+ * probably do), you can configure an admin \c admin_key in the plugin
+ * settings. When configured, all recording and RTP forwarding requests
+ * \b MUST include the correct \c admin_key value in an "admin_key"
+ * property, independently of whether Janus or Admin API are used for
+ * the request. An invalud or missing \c admin_key
  * will result in the request to be rejected. This will allow you to
  * only allow trusted clients (e.g., a controlled application server)
  * to use that feature on behalf of users using some custom logic.
@@ -1260,6 +1264,7 @@ typedef struct janus_sip_transfer {
 	struct janus_sip_session *session;
 	char *referred_by;
 	char *custom_headers;
+	struct janus_sip_session *owner;	/* Session whose stack nh_s belongs to (referenced, so its stack is never NULL) */
 	nua_handle_t *nh_s;
 	nua_saved_event_t saved[1];
 } janus_sip_transfer;
@@ -1456,6 +1461,23 @@ static char *janus_sip_session_contact_header_retrieve(janus_sip_session *sessio
 		return session->stack->contact_header;
 }
 
+static gboolean janus_sip_subscription_matches_handle(gpointer key, gpointer value, gpointer user_data) {
+	return (value == user_data);
+}
+
+/* Drop a subscription handle once the stack says its dialog usage is gone. The
+ * table's value destructor is nua_handle_destroy(), and that destroy is a
+ * signal to the stack thread, so this is safe from inside a callback for the
+ * same handle. */
+static void janus_sip_subscription_forget(janus_sip_session *session, nua_handle_t *nh) {
+	if(session == NULL || session->stack == NULL || nh == NULL)
+		return;
+	janus_mutex_lock(&session->stack->smutex);
+	if(session->stack->subscriptions != NULL)
+		g_hash_table_foreach_remove(session->stack->subscriptions, janus_sip_subscription_matches_handle, nh);
+	janus_mutex_unlock(&session->stack->smutex);
+}
+
 static void janus_sip_session_free(const janus_refcount *session_ref) {
 	janus_sip_session *session = janus_refcount_containerof(session_ref, janus_sip_session, ref);
 	/* Remove the reference to the core plugin session */
@@ -1598,14 +1620,58 @@ static void janus_sip_message_free(janus_sip_message *msg) {
 	g_free(msg);
 }
 
+/* Matcher for sweeping a closing session's transfers out of the global table */
+static gboolean janus_sip_transfer_owned_by_session(gpointer key, gpointer value, gpointer user_data) {
+	janus_sip_transfer *t = (janus_sip_transfer *)value;
+	return t != NULL && t->session == (janus_sip_session *)user_data;
+}
+
 static void janus_sip_transfer_destroy(janus_sip_transfer *t) {
 	if(t == NULL)
 		return;
+	/* The saved event holds a reference to the REFER message */
+	nua_destroy_event(t->saved);
 	g_free(t->referred_by);
 	g_free(t->custom_headers);
+	if(t->nh_s != NULL && t->owner != NULL) {
+		/* An out-of-dialog REFER leaves us a fresh unbound handle to destroy,
+		 * and we hold a reference to the handle in any case: it belongs to the
+		 * stack the REFER came on, so only touch it while that stack is there
+		 * (depending on the Sofia version, nua_destroy() may free it). If
+		 * that stack was torn down while the transfer was being used, we
+		 * can't tell whether the handle is still there, so our reference is
+		 * left alone: with Sofia versions where nua_destroy() doesn't free a
+		 * handle that was already destroyed, that one handle then leaks */
+		janus_mutex_lock(&t->owner->stack->smutex);
+		if(t->owner->stack->s_nua != NULL) {
+			gboolean adopted_call_handle = t->session != NULL && t->session->stack != NULL &&
+				t->nh_s == t->session->stack->s_nh_i;
+			if(nua_handle_magic(t->nh_s) == NULL && !adopted_call_handle)
+				nua_handle_destroy(t->nh_s);
+			nua_handle_unref(t->nh_s);
+		}
+		janus_mutex_unlock(&t->owner->stack->smutex);
+	}
+	if(t->owner != NULL)
+		janus_refcount_decrease(&t->owner->ref);
 	if(t->session != NULL)
 		janus_refcount_decrease(&t->session->ref);
 	g_free(t);
+}
+
+/* Transfers keep the NUA handle the REFER came on, which only lives as long
+ * as the NUA stack it belongs to: drop them before that stack goes away */
+typedef struct janus_sip_transfer_steal {
+	janus_sip_session *owner;
+	GList *stolen;
+} janus_sip_transfer_steal;
+static gboolean janus_sip_transfer_steal_owned(gpointer key, gpointer value, gpointer user_data) {
+	janus_sip_transfer *t = (janus_sip_transfer *)value;
+	janus_sip_transfer_steal *steal = (janus_sip_transfer_steal *)user_data;
+	if(t == NULL || t->owner != steal->owner)
+		return FALSE;
+	steal->stolen = g_list_prepend(steal->stolen, t);
+	return TRUE;
 }
 
 /* SRTP stuff (in case we need SDES) */
@@ -1928,7 +1994,7 @@ static json_t *janus_sip_get_incoming_headers(const sip_t *sip, const janus_sip_
 			char *header_prefix = (char *)temp->data;
 			if(header_prefix != NULL && unknown_header->un_name != NULL) {
 				if(strncasecmp(unknown_header->un_name, header_prefix, strlen(header_prefix)) == 0) {
-					json_object_set(headers, unknown_header->un_name, json_string(unknown_header->un_value));
+					json_object_set_new(headers, unknown_header->un_name, json_string(unknown_header->un_value));
 					break;
 				}
 			}
@@ -2105,7 +2171,7 @@ static void janus_sip_sofia_logger_parse_fromto(char *buffer, const char *what, 
 				end = strchr(start, '\n');
 			if(end) {
 				size_t count = end - start;
-				count = count >= idlen ? idlen - 1 : count;
+				count = count >= taglen ? taglen - 1 : count;
 				memcpy(tag, start, count);
 				tag[count] = '\0';
 			}
@@ -2796,11 +2862,12 @@ void janus_sip_destroy_session(janus_plugin_session *handle, int *error) {
 			janus_mutex_unlock(&master->mutex);
 		}
 	}
-	/* If this session was involved in a transfer, get rid of the reference */
-	if(session->refer_id) {
-		g_hash_table_remove(transfers, GUINT_TO_POINTER(session->refer_id));
-		session->refer_id = 0;
-	}
+	/* Every entry holds a reference to the session, and session->refer_id is
+	 * only the last transfer the application acted upon, so sweep them all.
+	 * sessions_mutex is held here. */
+	if(transfers != NULL)
+		g_hash_table_foreach_remove(transfers, janus_sip_transfer_owned_by_session, session);
+	session->refer_id = 0;
 	/* Shutdown the NUA */
 	if(session->stack) {
 		janus_mutex_lock(&session->stack->smutex);
@@ -3015,7 +3082,7 @@ static json_t *janus_sip_process_synchronous_request(janus_sip_session *session,
 			memset(&hints, 0, sizeof(hints));
 			if(s_family != 0)
 				hints.ai_family = s_family;
-			if(getaddrinfo(s_host, NULL, s_family != 0 ? &hints : NULL, &res) == 0) {
+			if(getaddrinfo(s_host, NULL, &hints, &res) == 0) {
 				start = res;
 				while(res != NULL) {
 					if(janus_network_address_from_sockaddr(res->ai_addr, &addr) == 0 &&
@@ -3839,6 +3906,15 @@ static void *janus_sip_handler(void *data) {
 					g_snprintf(error_cause, 512, "Session already a helper (%"SCNu32")", master_id);
 					goto error;
 				}
+				if(session->master_id != 0) {
+					/* This session registered as a master before, and is still
+					 * listed as one: it can't become a helper (of itself, too) */
+					janus_mutex_unlock(&sessions_mutex);
+					JANUS_LOG(LOG_ERR, "Session already a master (%"SCNu32")\n", session->master_id);
+					error_code = JANUS_SIP_ERROR_HELPER_ERROR;
+					g_snprintf(error_cause, 512, "Session already a master (%"SCNu32")", session->master_id);
+					goto error;
+				}
 				janus_sip_session *ms = g_hash_table_lookup(masters, GUINT_TO_POINTER(master_id));
 				if(ms == NULL) {
 					janus_mutex_unlock(&sessions_mutex);
@@ -4038,7 +4114,9 @@ static void *janus_sip_handler(void *data) {
 			char user_id[256];
 			/* Parse address */
 			username_text = json_string_value(username);
-			if(janus_sip_parse_uri(&username_uri, username_text) < 0) {
+			if(janus_sip_parse_uri(&username_uri, username_text) < 0 ||
+					username_uri.url->url_user == NULL || strlen(username_uri.url->url_user) == 0) {
+				/* We need a user part, e.g., sip:alice@example.com and not sip:example.com */
 				JANUS_LOG(LOG_ERR, "Invalid user address %s\n", username_text);
 				error_code = JANUS_SIP_ERROR_INVALID_ADDRESS;
 				g_snprintf(error_cause, 512, "Invalid user address %s\n", username_text);
@@ -4760,18 +4838,15 @@ send_invite:
 				JANUS_LOG(LOG_VERB, "Call is after a refer (%"SCNu32")\n", refer_id);
 				janus_mutex_lock(&sessions_mutex);
 				janus_sip_transfer *transfer = g_hash_table_lookup(transfers, GUINT_TO_POINTER(refer_id));
-				janus_mutex_unlock(&sessions_mutex);
 				if(transfer != NULL) {
-					if(session->refer_id > 0 && session->refer_id != refer_id) {
-						janus_mutex_lock(&sessions_mutex);
+					if(session->refer_id > 0 && session->refer_id != refer_id)
 						g_hash_table_remove(transfers, GUINT_TO_POINTER(session->refer_id));
-						janus_mutex_unlock(&sessions_mutex);
-					}
 					session->refer_id = refer_id;
 					referred_by = transfer->referred_by ? g_strdup(transfer->referred_by) : NULL;
 					/* Any custom headers we should include? (e.g., Replaces) */
 					janus_strlcat(custom_headers, transfer->custom_headers, sizeof(custom_headers));
 				}
+				janus_mutex_unlock(&sessions_mutex);
 			}
 			/* If the user negotiated simulcasting, just stick with the base substream */
 			json_t *msg_simulcast = (!session->media.late_offer && msg->jsep) ? json_object_get(msg->jsep, "simulcast") : NULL;
@@ -5304,8 +5379,11 @@ send_invite:
 			/* Wheck if we're declining a call transfer, rather than an incoming call */
 			guint32 refer_id = json_integer_value(json_object_get(root, "refer_id"));
 			if(refer_id > 0) {
+				/* Take the transfer out of the table, so that we can use it without holding the lock */
 				janus_mutex_lock(&sessions_mutex);
 				janus_sip_transfer *transfer = g_hash_table_lookup(transfers, GUINT_TO_POINTER(refer_id));
+				if(transfer != NULL)
+					g_hash_table_steal(transfers, GUINT_TO_POINTER(refer_id));
 				janus_mutex_unlock(&sessions_mutex);
 				if(transfer != NULL && transfer->nh_s != NULL) {
 					/* Send a NOTIFY with the error code */
@@ -5319,12 +5397,27 @@ send_invite:
 					}
 					char content[100];
 					g_snprintf(content, sizeof(content), "SIP/2.0 %d %s", response_code, sip_status_phrase(response_code));
-					nua_notify(transfer->nh_s,
-						NUTAG_SUBSTATE(nua_substate_terminated),
-						SIPTAG_CONTENT_TYPE_STR("message/sipfrag"),
-						SIPTAG_PAYLOAD_STR(content),
-						NUTAG_WITH_SAVED(transfer->saved),
-						TAG_END());
+					/* The handle can only be used as long as the stack it belongs to is there */
+					gboolean notified = FALSE;
+					janus_mutex_lock(&transfer->owner->stack->smutex);
+					if(transfer->owner->stack->s_nua != NULL) {
+						nua_notify(transfer->nh_s,
+							NUTAG_SUBSTATE(nua_substate_terminated),
+							SIPTAG_CONTENT_TYPE_STR("message/sipfrag"),
+							SIPTAG_PAYLOAD_STR(content),
+							NUTAG_WITH_SAVED(transfer->saved),
+							TAG_END());
+						notified = TRUE;
+					}
+					janus_mutex_unlock(&transfer->owner->stack->smutex);
+					janus_sip_transfer_destroy(transfer);
+					if(!notified) {
+						/* The stack the REFER came on went away in the meantime */
+						JANUS_LOG(LOG_ERR, "Wrong state (no transfer?)\n");
+						error_code = JANUS_SIP_ERROR_WRONG_STATE;
+						g_snprintf(error_cause, 512, "Wrong state (no transfer?)");
+						goto error;
+					}
 					/* Also notify event handlers */
 					if(notify_events && gateway->events_is_enabled()) {
 						json_t *info = json_object();
@@ -5338,14 +5431,9 @@ send_invite:
 					json_object_set_new(result, "event", json_string("declining"));
 					json_object_set_new(result, "refer_id", json_integer(refer_id));
 					json_object_set_new(result, "code", json_integer(response_code));
-					janus_mutex_lock(&sessions_mutex);
-					g_hash_table_remove(transfers, GUINT_TO_POINTER(refer_id));
-					janus_mutex_unlock(&sessions_mutex);
 					goto done;
 				} else {
-					janus_mutex_lock(&sessions_mutex);
-					g_hash_table_remove(transfers, GUINT_TO_POINTER(refer_id));
-					janus_mutex_unlock(&sessions_mutex);
+					janus_sip_transfer_destroy(transfer);
 					JANUS_LOG(LOG_ERR, "Wrong state (no transfer?)\n");
 					error_code = JANUS_SIP_ERROR_WRONG_STATE;
 					g_snprintf(error_cause, 512, "Wrong state (no transfer?)");
@@ -5638,6 +5726,18 @@ send_invite:
 			json_object_set_new(result, "event", json_string("hangingup"));
 		} else if(!strcasecmp(request_text, "recording")) {
 			/* Start or stop recording */
+			if(admin_key != NULL) {
+				/* An admin key was specified: make sure it was provided, and that it's valid */
+				JANUS_VALIDATE_JSON_OBJECT(root, adminkey_parameters,
+					error_code, error_cause, TRUE,
+					JANUS_SIP_ERROR_MISSING_ELEMENT, JANUS_SIP_ERROR_INVALID_ELEMENT);
+				if(error_code != 0)
+					goto error;
+				JANUS_CHECK_SECRET(admin_key, root, "admin_key", error_code, error_cause,
+					JANUS_SIP_ERROR_MISSING_ELEMENT, JANUS_SIP_ERROR_INVALID_ELEMENT, JANUS_SIP_ERROR_UNAUTHORIZED);
+				if(error_code != 0)
+					goto error;
+			}
 			if(!(session->status == janus_sip_call_status_inviting || /* Presume it makes sense to start recording with early media? */
 					session->status == janus_sip_call_status_progress ||
 					janus_sip_call_is_established(session))) {
@@ -6165,6 +6265,39 @@ error:
 
 
 /* Sofia callbacks */
+/* nua creates a fresh handle for every out-of-dialog request and leaves the
+ * unbound ones to us to destroy (see the nua_i_options docs). The adopted
+ * incoming-call handle is unbound as well, so spare that one. */
+static gboolean janus_sip_destroy_unbound_handle(janus_sip_session *session, nua_handle_t *nh, nua_hmagic_t *hmagic) {
+	if(nh == NULL || hmagic != NULL)
+		return FALSE;
+	if(session->stack != NULL && nh == session->stack->s_nh_i)
+		return FALSE;
+	nua_handle_destroy(nh);
+	return TRUE;
+}
+
+/* When an incoming INVITE is rejected after the session was already marked
+ * invited (the 488 media checks), destroying the handle means the queued
+ * nua_i_state(terminated) never arrives, and that was what reset the session to
+ * idle. Do that cleanup here instead. */
+static void janus_sip_drop_rejected_invite(janus_sip_session *session) {
+	janus_sip_call_update_status(session, janus_sip_call_status_idle);
+	janus_mutex_lock(&sessions_mutex);
+	if(session->callid) {
+		janus_sip_call *call = g_hash_table_lookup(callids, session->callid);
+		if(call) {
+			if(call->callee == session)
+				call->callee = NULL;
+			if(call->caller == NULL && call->callee == NULL)
+				g_hash_table_remove(callids, session->callid);
+		}
+		g_free(session->callid);
+		session->callid = NULL;
+	}
+	janus_mutex_unlock(&sessions_mutex);
+}
+
 void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase, nua_t *nua, nua_magic_t *magic, nua_handle_t *nh, nua_hmagic_t *hmagic, sip_t const *sip, tagi_t tags[])
 {
 	janus_sip_session *session = (janus_sip_session *)(hmagic ? hmagic : magic);
@@ -6331,6 +6464,34 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 			JANUS_LOG(LOG_VERB, "[%s][%s]: %d %s\n", session->account.username, nua_event_name(event), status, phrase ? phrase : "??");
 			/* We had a reference to this session for this call, get rid of it */
 			janus_sip_unref_active_call(session);
+			/* Last event sofia sends for the call, and the handle is ours: the
+			 * first event delivered on it made the stack take a user reference
+			 * it never gives back. It cannot be destroyed any earlier - that
+			 * would drop the queued events, this one included. session->stack
+			 * is still alive here, since this event returns the reference the
+			 * teardown waits for. */
+			if(nh != NULL && nh != session->stack->s_nh_i &&
+					nh != session->stack->s_nh_r && nh != session->stack->s_nh_m) {
+				/* An in-dialog REFER stored this same handle in the transfers
+				 * table; clear those pointers or the sweep at session close
+				 * would destroy it a second time, and drop the reference each
+				 * of them holds (we're on the stack the handle belongs to) */
+				janus_mutex_lock(&sessions_mutex);
+				if(transfers != NULL) {
+					GHashTableIter titer;
+					gpointer tvalue;
+					g_hash_table_iter_init(&titer, transfers);
+					while(g_hash_table_iter_next(&titer, NULL, &tvalue)) {
+						janus_sip_transfer *t = (janus_sip_transfer *)tvalue;
+						if(t != NULL && t->nh_s == nh) {
+							t->nh_s = NULL;
+							nua_handle_unref(nh);
+						}
+					}
+				}
+				janus_mutex_unlock(&sessions_mutex);
+				nua_handle_destroy(nh);
+			}
 			break;
 		}
 	/* SIP requests */
@@ -6363,11 +6524,18 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 			if(ssip == NULL) {
 				JANUS_LOG(LOG_ERR, "\tInvalid SIP stack\n");
 				nua_respond(nh, 500, sip_status_phrase(500), TAG_END());
+				/* Once i_invite has been delivered the handle is ours even on a
+				 * final error response, and this event's active-call reference
+				 * has to go back on every path that does not keep the call */
+				janus_sip_destroy_unbound_handle(session, nh, hmagic);
+				janus_sip_unref_active_call(session);
 				break;
 			}
 			if(sip->sip_from == NULL || sip->sip_to == NULL) {
 				JANUS_LOG(LOG_ERR, "\tInvalid request (missing From or To)\n");
 				nua_respond(nh, 400, sip_status_phrase(400), TAG_END());
+				janus_sip_destroy_unbound_handle(session, nh, hmagic);
+				janus_sip_unref_active_call(session);
 				break;
 			}
 			gboolean reinvite = FALSE, busy = FALSE;
@@ -6416,6 +6584,8 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 				}
 				JANUS_LOG(LOG_VERB, "\tAlready in a call (busy, status=%s)\n", janus_sip_call_status_string(session->status));
 				nua_respond(nh, 486, sip_status_phrase(486), TAG_END());
+				janus_sip_destroy_unbound_handle(session, nh, hmagic);
+				janus_sip_unref_active_call(session);
 				/* Notify the web app about the missed invite */
 				json_t *missed = json_object();
 				json_object_set_new(missed, "sip", json_string("event"));
@@ -6462,6 +6632,10 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 					JANUS_LOG(LOG_ERR, "\tError parsing SDP! %s\n", sdperror);
 					g_atomic_int_set(&session->establishing, 0);
 					nua_respond(nh, 488, sip_status_phrase(488), TAG_END());
+					janus_sip_destroy_unbound_handle(session, nh, hmagic);
+					/* A re-INVITE gave its reference back at the branch above */
+					if(!reinvite)
+						janus_sip_unref_active_call(session);
 					break;
 				}
 			}
@@ -6505,6 +6679,10 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 				if(!session->media.has_audio && !session->media.has_video) {
 					g_atomic_int_set(&session->establishing, 0);
 					nua_respond(nh, 488, sip_status_phrase(488), TAG_END());
+					if(janus_sip_destroy_unbound_handle(session, nh, hmagic) && !reinvite)
+						janus_sip_drop_rejected_invite(session);
+					if(!reinvite)
+						janus_sip_unref_active_call(session);
 					janus_sdp_destroy(sdp);
 					break;
 				}
@@ -6512,6 +6690,10 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 				if(!session->media.remote_audio_ip && !session->media.remote_video_ip) {
 					g_atomic_int_set(&session->establishing, 0);
 					nua_respond(nh, 488, sip_status_phrase(488), TAG_END());
+					if(janus_sip_destroy_unbound_handle(session, nh, hmagic) && !reinvite)
+						janus_sip_drop_rejected_invite(session);
+					if(!reinvite)
+						janus_sip_unref_active_call(session);
 					janus_sdp_destroy(sdp);
 					break;
 				}
@@ -6616,6 +6798,9 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 			if(sip == NULL || sip->sip_refer_to == NULL) {
 				JANUS_LOG(LOG_ERR, "Missing Refer-To header\n");
 				nua_respond(nh, 400, sip_status_phrase(400), TAG_END());
+				/* REFER is an application method, so the stack will not destroy
+				 * the per-request handle after the response we just sent */
+				janus_sip_destroy_unbound_handle(session, nh, hmagic);
 				break;
 			}
 			/* Access the headers we need */
@@ -6649,25 +6834,44 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 			/* Send a 202 back */
 			nua_respond(nh, 202, sip_status_phrase(202), NUTAG_WITH_CURRENT(nua), TAG_END());
 			JANUS_LOG(LOG_VERB, "[%p] 202\n", nh);
-			/* Take note of the session and NUA handle we got the REFER from (for NOTIFY) */
+			/* Take note of the session and NUA handle we got the REFER from (for
+			 * NOTIFY), but only while the session is still alive: teardown sweeps
+			 * this table and marks the session destroyed under this same mutex,
+			 * so once the flag is visible the sweep has already run and a record
+			 * inserted now would never be reclaimed. */
 			janus_mutex_lock(&sessions_mutex);
 			guint32 refer_id = 0;
-			while(refer_id == 0) {
-				refer_id = janus_random_uint32();
-				if(g_hash_table_lookup(transfers, GUINT_TO_POINTER(refer_id)) != NULL) {
-					refer_id = 0;
-					continue;
+			if(!g_atomic_int_get(&session->destroyed)) {
+				while(refer_id == 0) {
+					refer_id = janus_random_uint32();
+					if(g_hash_table_lookup(transfers, GUINT_TO_POINTER(refer_id)) != NULL) {
+						refer_id = 0;
+						continue;
+					}
+					janus_sip_transfer *t = g_malloc(sizeof(janus_sip_transfer));
+					janus_refcount_increase(&session->ref);
+					t->session = session;
+					t->referred_by = referred_by ? g_strdup(referred_by) : NULL;
+					t->custom_headers = custom_headers ? g_strdup(custom_headers) : NULL;
+					t->owner = (janus_sip_session *)magic;
+					janus_refcount_increase(&t->owner->ref);
+					t->nh_s = nua_handle_ref(nh);
+					nua_save_event(nua, t->saved);
+					g_hash_table_insert(transfers, GUINT_TO_POINTER(refer_id), t);
 				}
-				janus_sip_transfer *t = g_malloc(sizeof(janus_sip_transfer));
-				janus_refcount_increase(&session->ref);
-				t->session = session;
-				t->referred_by = referred_by ? g_strdup(referred_by) : NULL;
-				t->custom_headers = custom_headers ? g_strdup(custom_headers) : NULL;
-				t->nh_s = nh;
-				nua_save_event(nua, t->saved);
-				g_hash_table_insert(transfers, GUINT_TO_POINTER(refer_id), t);
 			}
 			janus_mutex_unlock(&sessions_mutex);
+			if(refer_id == 0) {
+				/* Torn down while this REFER was in flight: the 202 above already
+				 * went out on the still-live stack, so just drop what the normal
+				 * path would have consumed */
+				janus_sip_destroy_unbound_handle(session, nh, hmagic);
+				g_free(replaces);
+				su_free(session->stack->s_home, referred_by);
+				su_free(session->stack->s_home, refer_to);
+				su_free(session->stack->s_home, custom_headers);
+				break;
+			}
 			/* Notify the application */
 			json_t *info = json_object();
 			json_object_set_new(info, "sip", json_string("event"));
@@ -6698,6 +6902,8 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 		}
 		case nua_i_info: {
 			JANUS_LOG(LOG_VERB, "[%s][%s]: %d %s\n", session->account.username, nua_event_name(event), status, phrase ? phrase : "??");
+			/* Safe here: what follows only reads the event's own sip object */
+			janus_sip_destroy_unbound_handle(session, nh, hmagic);
 			/* We expect a payload */
 			if(!sip->sip_content_type || !sip->sip_content_type->c_type || !sip->sip_payload || !sip->sip_payload->pl_data) {
 				return;
@@ -6731,6 +6937,8 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 		}
 		case nua_i_message: {
 			JANUS_LOG(LOG_VERB, "[%s][%s]: %d %s\n", session->account.username, nua_event_name(event), status, phrase ? phrase : "??");
+			/* Safe here: what follows only reads the event's own sip object */
+			janus_sip_destroy_unbound_handle(session, nh, hmagic);
 			/* We expect a payload */
 			if(!sip->sip_content_type || !sip->sip_content_type->c_type || !sip->sip_payload || !sip->sip_payload->pl_data) {
 				return;
@@ -6764,6 +6972,13 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 		}
 		case nua_i_notify: {
 			JANUS_LOG(LOG_VERB, "[%s][%s]: %d %s\n", session->account.username, nua_event_name(event), status, phrase ? phrase : "??");
+			/* The one signal sofia gives for every way a subscription ends,
+			 * including the internal "Fetch Timeouts without NOTIFY" event,
+			 * which carries no SIP message - hence before the checks below */
+			const tagi_t *substate_tag = tl_find(tags, nutag_substate);
+			if(substate_tag != NULL &&
+					(enum nua_substate)(substate_tag->t_value) == nua_substate_terminated)
+				janus_sip_subscription_forget(session, nh);
 			/* We expect a payload */
 			if(!sip) {
 				/* No SIP message? Maybe an internal message? */
@@ -6804,6 +7019,7 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 			JANUS_LOG(LOG_VERB, "[%s][%s]: %d %s\n", session->account.username, nua_event_name(event), status, phrase ? phrase : "??");
 			/* Stack responds automatically to OPTIONS request unless OPTIONS is
 			 * included in the set of application methods, set by NUTAG_APPL_METHOD(). */
+			janus_sip_destroy_unbound_handle(session, nh, hmagic);
 			break;
 	/* Responses */
 		case nua_r_get_params:
@@ -6837,17 +7053,26 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 			if(status >= 200 && ssip != NULL) {
 				/* Check if this session (and/or its helpers) had dangling
 				 * references for ongoing calls: we won't receive other events
-				 * after this, so it's up to us to clean up after ourselves */
+				 * after this, so it's up to us to clean up after ourselves.
+				 * A helper's call handle lives on this stack too, and the helper
+				 * got no event for the call the shutdown just ended: make it
+				 * forget that handle, which is freed together with the stack.
+				 * A PeerConnection hangup uses the handle while holding
+				 * sessions_mutex, hence the lock */
+				janus_mutex_lock(&sessions_mutex);
 				janus_mutex_lock(&session->mutex);
 				while(session->active_calls) {
 					janus_sip_session *s = (janus_sip_session *)session->active_calls->data;
 					if(s != NULL) {
+						if(s != session && s->stack != NULL && (s->master == NULL || s->master == session))
+							s->stack->s_nh_i = NULL;
 						JANUS_LOG(LOG_VERB, "[%p] Removing reference\n", s);
 						janus_refcount_decrease(&s->ref);
 					}
 					session->active_calls = g_list_remove(session->active_calls, s);
 				}
 				janus_mutex_unlock(&session->mutex);
+				janus_mutex_unlock(&sessions_mutex);
 				/* End the event loop: su_root_run() will return */
 				su_root_break(ssip->s_root);
 			}
@@ -7055,18 +7280,33 @@ void janus_sip_sofia_callback(nua_event_t event, int status, char const *phrase,
 
 			/* If this INVITE was triggered by a REFER, notify the transferer */
 			if(session->refer_id > 0) {
+				/* Take our own references, so that we can use the handle without holding the lock */
+				janus_sip_session *owner = NULL;
+				nua_handle_t *nh_s = NULL;
 				janus_mutex_lock(&sessions_mutex);
 				janus_sip_transfer *transfer = g_hash_table_lookup(transfers, GUINT_TO_POINTER(session->refer_id));
-				janus_mutex_unlock(&sessions_mutex);
 				if(transfer != NULL && transfer->nh_s != NULL) {
-					/* Send a NOTIFY */
+					owner = transfer->owner;
+					janus_refcount_increase(&owner->ref);
+					nh_s = nua_handle_ref(transfer->nh_s);
+				}
+				janus_mutex_unlock(&sessions_mutex);
+				if(nh_s != NULL) {
+					/* Send a NOTIFY, as long as the stack the handle belongs to is there
+					 * (if it's gone, our reference is left alone, as in janus_sip_transfer_destroy) */
 					char content[100];
 					g_snprintf(content, sizeof(content), "SIP/2.0 %d %s", status, phrase);
-					nua_notify(transfer->nh_s,
-						NUTAG_SUBSTATE(nua_substate_active),
-						SIPTAG_CONTENT_TYPE_STR("message/sipfrag"),
-						SIPTAG_PAYLOAD_STR(content),
-						TAG_END());
+					janus_mutex_lock(&owner->stack->smutex);
+					if(owner->stack->s_nua != NULL) {
+						nua_notify(nh_s,
+							NUTAG_SUBSTATE(nua_substate_active),
+							SIPTAG_CONTENT_TYPE_STR("message/sipfrag"),
+							SIPTAG_PAYLOAD_STR(content),
+							TAG_END());
+						nua_handle_unref(nh_s);
+					}
+					janus_mutex_unlock(&owner->stack->smutex);
+					janus_refcount_decrease(&owner->ref);
 				}
 			}
 
@@ -7593,8 +7833,15 @@ auth_failed:
 					TAG_END());
 				break;
 			} else if(status >= 400) {
-				/* Something went wrong */
+				/* Something went wrong: the stack has dropped the dialog usage
+				 * (an initial SUBSCRIBE that never became ready, or a refresh
+				 * shut down gracefully) without telling us through i_notify,
+				 * so the entry in stack->subscriptions is now a handle with no
+				 * subscription. Reap it: keeping it leaks the handle for the
+				 * lifetime of the session, and a later subscribe reusing the
+				 * same call_id would resend on a half-dead dialog. */
 				JANUS_LOG(LOG_WARN, "[%s] SUBSCRIBE failed: %d %s\n", session->account.username, status, phrase ? phrase : "");
+				janus_sip_subscription_forget(session, nh);
 				json_t *event = json_object();
 				json_object_set_new(event, "sip", json_string("event"));
 				if(sip && sip->sip_call_id)
@@ -8538,7 +8785,7 @@ static void *janus_sip_relay_thread(void *data) {
 						continue;
 					}
 					janus_rtp_header *header = (janus_rtp_header *)buffer;
-					janus_sip_check_rfc2833(session, buffer, bytes);
+					gboolean decrypted = TRUE;
 					if(session->media.audio_ssrc_peer == 0) {
 						session->media.audio_ssrc_peer = ntohl(header->ssrc);
 						JANUS_LOG(LOG_VERB, "Got SIP peer audio SSRC: %"SCNu32"\n", session->media.audio_ssrc_peer);
@@ -8555,7 +8802,11 @@ static void *janus_sip_relay_thread(void *data) {
 							continue;
 						}
 						bytes = buflen;
+						decrypted = (res == srtp_err_status_ok);
 					}
+					/* Only look for DTMF in packets we authenticated and decrypted */
+					if(decrypted)
+						janus_sip_check_rfc2833(session, buffer, bytes);
 					/* Check if the SSRC changed (e.g., after a re-INVITE or UPDATE) */
 					janus_rtp_header_update(header, &session->media.acontext, FALSE, 0);
 					/* Check if there are forwarders interested in this traffic */
@@ -8787,7 +9038,14 @@ gpointer janus_sip_sofia_thread(gpointer user_data) {
 	if(query_contact_header)
 		nua_get_params(session->stack->s_nua, SIPTAG_FROM_STR(""), TAG_END());
 	su_root_run(session->stack->s_root);
-	/* When we get here, we're done */
+	/* When we get here, we're done: get rid of the transfers that were
+	 * REFERred to us via this stack, while their handles can still be released */
+	janus_sip_transfer_steal steal = { .owner = session, .stolen = NULL };
+	janus_mutex_lock(&sessions_mutex);
+	if(transfers != NULL)
+		g_hash_table_foreach_steal(transfers, janus_sip_transfer_steal_owned, &steal);
+	janus_mutex_unlock(&sessions_mutex);
+	g_list_free_full(steal.stolen, (GDestroyNotify)janus_sip_transfer_destroy);
 	janus_mutex_lock(&session->stack->smutex);
 	nua_t *s_nua = session->stack->s_nua;
 	session->stack->s_nua = NULL;

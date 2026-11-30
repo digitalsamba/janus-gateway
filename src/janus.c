@@ -4562,6 +4562,20 @@ gboolean janus_plugin_auth_signature_contains(janus_plugin *plugin, const char *
 
 /* Main */
 gint main(int argc, char *argv[]) {
+#if defined(__linux__)
+	{
+		/* Some libcs (musl: 128 KB) give new threads a stack too small for jansson's
+		 * 2048-level nesting limit. Raise the default, never lower it. */
+		pthread_attr_t attr;
+		size_t size = 0;
+		if(pthread_getattr_default_np(&attr) == 0) {
+			if(pthread_attr_getstacksize(&attr, &size) == 0 && size < 512 * 1024 &&
+					pthread_attr_setstacksize(&attr, 512 * 1024) == 0)
+				pthread_setattr_default_np(&attr);
+			pthread_attr_destroy(&attr);
+		}
+	}
+#endif
 	/* Core dumps may be disallowed by parent of this process; change that */
 	struct rlimit core_limits;
 	core_limits.rlim_cur = core_limits.rlim_max = RLIM_INFINITY;
@@ -5642,7 +5656,11 @@ gint main(int argc, char *argv[]) {
 	item = janus_config_get(config, config_certs, janus_config_type_item, "dtls_accept_selfsigned");
 	if(item && item->value)
 		dtls_accept_selfsigned = janus_is_true(item->value);
-	if(janus_dtls_srtp_init(server_pem, server_key, password, dtls_ciphers, dtls_timeout, rsa_private_key, dtls_accept_selfsigned) < 0) {
+	gboolean dtls_pqc = FALSE;
+	item = janus_config_get(config, config_certs, janus_config_type_item, "dtls_pqc");
+	if(item && item->value)
+		dtls_pqc = janus_is_true(item->value);
+	if(janus_dtls_srtp_init(server_pem, server_key, password, dtls_ciphers, dtls_timeout, rsa_private_key, dtls_accept_selfsigned, dtls_pqc) < 0) {
 		janus_options_destroy();
 		exit(1);
 	}

@@ -49,6 +49,7 @@ room-<unique room ID>: {
 	record_dir = /path/to/ (path to save the recording to, makes record_file a relative path if provided)
 	mjrs = true|false (whether all participants in the room should be individually recorded to mjr files, default=false)
 	mjrs_dir = "/path/to/" (path to save the mjr files to)
+	lock_record = true|false (whether recordings can only be started/stopped if the secret is provided, default=false)
 	allow_rtp_participants = true|false (whether participants should be allowed to join
 		via plain RTP as well, rather than just WebRTC, default=false)
 	groups = optional, non-hierarchical, array of groups to tag participants, for external forwarding purposes only
@@ -156,6 +157,7 @@ room-<unique room ID>: {
 	"record_dir" : "</path/to/, optional; makes record_file a relative path, if provided>",
 	"mjrs" : <true|false (whether all participants in the room should be individually recorded to mjr files, default=false)>,
 	"mjrs_dir" : "</path/to/, optional>",
+	"lock_record" : <true|false, whether the room recording state can only be changed providing the secret, default=false>,
 	"allow_rtp_participants" : <true|false, whether participants should be allowed to join via plain RTP as well, default=false>,
 	"groups" : [ non-hierarchical array of string group names to use to gat participants, for external forwarding purposes only, optional]
 }
@@ -213,6 +215,7 @@ room-<unique room ID>: {
 	"new_is_private" : <true|false, whether the room should appear in a list request>,
 	"new_record_dir" : "<new path where new recording files should be saved>",
 	"new_mjrs_dir" : "<new path where new MJR files should be saved>",
+	"new_lock_record" : <true|false, whether recording state can only be changed when providing the room secret>,
 	"permanent" : <true|false, whether the room should be also removed from the config file, default=false>
 }
 \endverbatim
@@ -705,9 +708,15 @@ room-<unique room ID>: {
 {
 	"audiobridge" : "announcement-stopped",
 	"room" : <unique numeric ID, same as request>,
-	"file_id" : "<unique string ID of the announcement>"
+	"file_id" : "<unique string ID of the announcement>",
+	"error" : "<error description as a string, only present if the playback stopped because of an error reading or decoding the file>"
 }
 \endverbatim
+ *
+ * Notice that the mixer plays 20ms of audio at a time, so the Opus
+ * packets in the file must be 20ms long (the \c opusenc default): files
+ * with longer packets will stop with an error, and shorter packets are
+ * not supported either.
  *
  * You can check whether a specific playback is still going on in a room,
  * you can use the \c is_playing request, which has to be formatted as follows:
@@ -994,6 +1003,18 @@ room-<unique room ID>: {
  * the room will be notified about this by means of a \c event notification,
  * which will only include the \c room and the updated participant as the
  * only object in a \c participants array.
+ *
+ * Notice that normally participants can normally change their own
+ * recording state via \c configure requests: this was done to allow the
+ * maximum flexibility, where rather than globally or automatically record
+ * something, you may want to individually record some contributions and
+ * to a specific file. That said, if you'd rather ensure that participants
+ * can't stop their recording if a global recording is enabled, or start
+ * it when the room is not supposed to be recorded instead, then you should
+ * make sure the room is created with the \c lock_record property set to
+ * \c true : this way, the recording state can only be changed if the room
+ * secret is provided, thus ensuring that only an administrator will normally
+ * be able to do that (e.g., using the \c enable_recording just introduced).
  *
  * If you're the administrator of a room (that is, you created it and have access to the secret)
  * you can mute or unmute individual participants using the \c mute or \c unmute request
@@ -1332,6 +1353,7 @@ static struct janus_json_parameter create_parameters[] = {
 	{"record_dir", JSON_STRING, 0},
 	{"mjrs", JANUS_JSON_BOOL, 0},
 	{"mjrs_dir", JSON_STRING, 0},
+	{"lock_record", JANUS_JSON_BOOL, 0},
 	{"allow_rtp_participants", JANUS_JSON_BOOL, 0},
 	{"permanent", JANUS_JSON_BOOL, 0},
 	{"audiolevel_ext", JANUS_JSON_BOOL, 0},
@@ -1353,6 +1375,7 @@ static struct janus_json_parameter edit_parameters[] = {
 	{"new_is_private", JANUS_JSON_BOOL, 0},
 	{"new_record_dir", JSON_STRING, 0},
 	{"new_mjrs_dir", JSON_STRING, 0},
+	{"new_lock_record", JANUS_JSON_BOOL, 0},
 	{"permanent", JANUS_JSON_BOOL, 0}
 };
 static struct janus_json_parameter destroy_parameters[] = {
@@ -1522,6 +1545,7 @@ typedef struct janus_audiobridge_room {
 	gboolean mjrs;				/* Whether all participants in the room should be individually recorded to mjr files or not */
 	gchar *mjrs_dir;			/* Folder to save the mjrs file to */
 	FILE *recording;			/* File to record the room into */
+	gboolean lock_record;		/* Whether recording state can only be changed providing the room secret */
 	gint64 record_lastupdate;	/* Time when we last updated the wav header */
 	volatile gint wav_header_added;	/* If wav header is added in recording file */
 	gint64 rec_start_time;		/* Time when recording started for generating file name */
@@ -1608,7 +1632,10 @@ static gboolean janus_audiobridge_ogg_is_opus(ogg_page *page) {
 	ogg_stream_clear(&state);
 	return FALSE;
 }
-/* Helper method to traverse the Opus file until we get a packet we can send */
+/* Helper method to traverse the Opus file until we get a packet we can send:
+ * length is the number of samples per channel the buffer can hold. Returns the
+ * number of decoded samples per channel, 0 when the file is over, or a negative
+ * value in case of errors (see janus_audiobridge_file_error) */
 static int janus_audiobridge_file_read(janus_audiobridge_file *ctx, OpusDecoder *decoder, opus_int16 *buffer, int length) {
 	if(ctx == NULL || ctx->file == NULL || decoder == NULL || buffer == NULL)
 		return -1;
@@ -1696,11 +1723,31 @@ static int janus_audiobridge_file_read(janus_audiobridge_file *ctx, OpusDecoder 
 			/* Decode the audio */
 			length = opus_decode(decoder, ctx->pkt.packet, ctx->pkt.bytes,
 				(opus_int16 *)buffer, length, 0);
+			if(length < 0) {
+				JANUS_LOG(LOG_ERR, "[%s] Error decoding Opus frame: %d (%s)\n",
+					ctx->id, length, opus_strerror(length));
+				/* Frames longer than the buffer (e.g., > 20ms in the mixer) end up as OPUS_BUFFER_TOO_SMALL */
+				return (length == OPUS_BUFFER_TOO_SMALL ? -10 : -8);
+			}
 			return length;
 		}
 	}
 	/* If we got here, continue with the iteration */
 	return -9;
+}
+/* Helper method to describe an error returned by janus_audiobridge_file_read */
+static const char *janus_audiobridge_file_error(int error) {
+	switch(error) {
+		case -6:
+			return "No Opus stream in the file";
+		case -8:
+			return "Error decoding Opus frame";
+		case -10:
+			return "Unsupported Opus frame size (only 20ms frames are supported)";
+		default:
+			break;
+	}
+	return "Error parsing the Ogg file";
 }
 /* Helper method to cleanup an Opus context */
 static void janus_audiobridge_file_free(janus_audiobridge_file *ctx) {
@@ -1792,6 +1839,9 @@ typedef struct janus_audiobridge_participant {
 	int expected_loss;			/* Percentage of expected loss, to configure libopus outgoing FEC behaviour (default=0, no FEC even if negotiated) */
 	uint32_t last_timestamp;	/* Last in seq timestamp */
 	uint16_t last_seq; 		/* Last sequence number */
+	gboolean jb_seq_init;		/* Whether jb_last_seq/jb_ext_seq have been initialized */
+	uint16_t jb_last_seq;		/* Highest RTP sequence number queued in the jitter buffer */
+	uint32_t jb_ext_seq;		/* Extended (unwrapped) version of jb_last_seq, used for jitter buffer timestamps */
 	gboolean reset;				/* Whether or not the Opus context must be reset, without re-joining the room */
 	GThread *thread;			/* Encoding thread for this participant */
 	gboolean mjr_active;		/* Whether this participant has to be recorded to an mjr file or not */
@@ -1848,6 +1898,8 @@ static void janus_audiobridge_participant_clear_jitter_buffer(janus_audiobridge_
 	if(participant->jitter) {
 		jitter_buffer_reset(participant->jitter);
 	}
+	/* The jitter buffer starts over, so restart the sequence number unwrapping too */
+	participant->jb_seq_init = FALSE;
 }
 
 static void janus_audiobridge_participant_clear_inbuf(janus_audiobridge_participant *participant) {
@@ -1982,14 +2034,18 @@ static void janus_audiobridge_room_free(const janus_refcount *audiobridge_ref) {
 	g_free(audiobridge->room_pin);
 	g_free(audiobridge->record_file);
 	g_free(audiobridge->record_dir);
-	g_hash_table_destroy(audiobridge->participants);
-	g_hash_table_destroy(audiobridge->anncs);
-	g_hash_table_destroy(audiobridge->allowed);
+	if(audiobridge->participants)
+		g_hash_table_destroy(audiobridge->participants);
+	if(audiobridge->anncs)
+		g_hash_table_destroy(audiobridge->anncs);
+	if(audiobridge->allowed)
+		g_hash_table_destroy(audiobridge->allowed);
 	if(audiobridge->rtp_udp_sock > 0)
 		close(audiobridge->rtp_udp_sock);
 	if(audiobridge->rtp_encoder)
 		opus_encoder_destroy(audiobridge->rtp_encoder);
-	g_hash_table_destroy(audiobridge->rtp_forwarders);
+	if(audiobridge->rtp_forwarders)
+		g_hash_table_destroy(audiobridge->rtp_forwarders);
 	if(audiobridge->groups)
 		g_hash_table_destroy(audiobridge->groups);
 	if(audiobridge->groups_byid)
@@ -2506,6 +2562,18 @@ static int janus_audiobridge_create_static_rtp_forwarder(janus_config_category *
 	return 0;
 }
 
+/* Helper method to check if a file has a specific extension */
+static gboolean janus_audiobridge_check_extension(const char *filename, const char *extension) {
+	if(filename == NULL || extension == NULL)
+		return FALSE;
+	size_t flen = strlen(filename);
+	size_t elen = strlen(extension);
+	if(flen == 0 || elen == 0 || flen < elen)
+		return FALSE;
+	const char *suffix = filename + flen - elen;
+	return (strstr(suffix, extension) == suffix);
+}
+
 /* Plugin implementation */
 int janus_audiobridge_init(janus_callbacks *callback, const char *config_path) {
 	if(g_atomic_int_get(&stopping)) {
@@ -2672,6 +2740,7 @@ int janus_audiobridge_init(janus_callbacks *callback, const char *config_path) {
 			janus_config_item *recdir = janus_config_get(config, cat, janus_config_type_item, "record_dir");
 			janus_config_item *mjrs = janus_config_get(config, cat, janus_config_type_item, "mjrs");
 			janus_config_item *mjrsdir = janus_config_get(config, cat, janus_config_type_item, "mjrs_dir");
+			janus_config_item *lock_record = janus_config_get(config, cat, janus_config_type_item, "lock_record");
 			janus_config_item *allowrtp = janus_config_get(config, cat, janus_config_type_item, "allow_rtp_participants");
 			if(sampling == NULL || sampling->value == NULL) {
 				JANUS_LOG(LOG_ERR, "Can't add the AudioBridge room, missing mandatory information...\n");
@@ -2803,8 +2872,16 @@ int janus_audiobridge_init(janus_callbacks *callback, const char *config_path) {
 			g_atomic_int_set(&audiobridge->record, 0);
 			if(record && record->value && janus_is_true(record->value))
 				g_atomic_int_set(&audiobridge->record, 1);
-			if(recfile && recfile->value)
+			if(recfile && recfile->value) {
+				/* Make sure the extension is .wav */
+				if(!janus_audiobridge_check_extension(recfile->value, ".wav")) {
+					JANUS_LOG(LOG_ERR, "Unsupported extension, AudioBridge mixes can only be recorded to .wav\n");
+					janus_audiobridge_room_destroy(audiobridge);
+					cl = cl->next;
+					continue;
+				}
 				audiobridge->record_file = g_strdup(recfile->value);
+			}
 			if(recdir && recdir->value) {
 				audiobridge->record_dir = g_strdup(recdir->value);
 				if(janus_mkdir(audiobridge->record_dir, 0755) < 0) {
@@ -2813,6 +2890,8 @@ int janus_audiobridge_init(janus_callbacks *callback, const char *config_path) {
 				}
 			}
 			audiobridge->recording = NULL;
+			if(lock_record && lock_record->value)
+				audiobridge->lock_record = janus_is_true(lock_record->value);
 			if(mjrs && mjrs->value && janus_is_true(mjrs->value))
 				audiobridge->mjrs = TRUE;
 			if(mjrsdir && mjrsdir->value)
@@ -2824,8 +2903,9 @@ int janus_audiobridge_init(janus_callbacks *callback, const char *config_path) {
 			audiobridge->participants = g_hash_table_new_full(
 				string_ids ? g_str_hash : g_int64_hash, string_ids ? g_str_equal : g_int64_equal,
 				(GDestroyNotify)g_free, (GDestroyNotify)janus_audiobridge_participant_unref);
+			/* Announcements have no session to destroy them, so we do it when we remove them */
 			audiobridge->anncs = g_hash_table_new_full(g_str_hash, g_str_equal,
-				(GDestroyNotify)g_free, (GDestroyNotify)janus_audiobridge_participant_unref);
+				(GDestroyNotify)g_free, (GDestroyNotify)janus_audiobridge_participant_destroy);
 			audiobridge->check_tokens = FALSE;	/* Static rooms can't have an "allowed" list yet, no hooks to the configuration file */
 			audiobridge->allowed = g_hash_table_new_full(g_str_hash, g_str_equal, (GDestroyNotify)g_free, NULL);
 			if(groups != NULL) {
@@ -3268,6 +3348,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 		json_t *recdir = json_object_get(root, "record_dir");
 		json_t *mjrs = json_object_get(root, "mjrs");
 		json_t *mjrsdir = json_object_get(root, "mjrs_dir");
+		json_t *lock_record = json_object_get(root, "lock_record");
 		json_t *allowrtp = json_object_get(root, "allow_rtp_participants");
 		json_t *permanent = json_object_get(root, "permanent");
 		json_t *use_limiter = json_object_get(root, "use_limiter");
@@ -3316,6 +3397,20 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				g_snprintf(error_cause, 512, "Invalid element in the groups array (not a string)");
 				goto prepare_response;
 			}
+		}
+		uint32_t sampling_rate = sampling ? json_integer_value(sampling) : 16000;
+		switch(sampling_rate) {
+			case 8000:
+			case 12000:
+			case 16000:
+			case 24000:
+			case 48000:
+				break;
+			default:
+				JANUS_LOG(LOG_ERR, "Unsupported sampling rate %"SCNu32"...\n", sampling_rate);
+				error_code = JANUS_AUDIOBRIDGE_ERROR_UNKNOWN_ERROR;
+				g_snprintf(error_cause, 512, "Unsupported sampling rate %"SCNu32, sampling_rate);
+				goto prepare_response;
 		}
 		gboolean save = permanent ? json_is_true(permanent) : FALSE;
 		if(save && config == NULL) {
@@ -3390,10 +3485,8 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 			audiobridge->room_secret = g_strdup(json_string_value(secret));
 		if(pin)
 			audiobridge->room_pin = g_strdup(json_string_value(pin));
-		if(sampling)
-			audiobridge->sampling_rate = json_integer_value(sampling);
-		else
-			audiobridge->sampling_rate = 16000;
+		audiobridge->sampling_rate = sampling_rate;
+		JANUS_LOG(LOG_VERB, "Sampling rate for mixing: %"SCNu32"\n", audiobridge->sampling_rate);
 		audiobridge->spatial_audio = spatial ? json_is_true(spatial) : FALSE;
 		audiobridge->audiolevel_ext = audiolevel_ext ? json_is_true(audiolevel_ext) : TRUE;
 		audiobridge->audiolevel_event = audiolevel_event ? json_is_true(audiolevel_event) : FALSE;
@@ -3438,31 +3531,24 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 			JANUS_LOG(LOG_WARN, "RNNoise unavailable, denoising not supported\n");
 		}
 #endif
-		switch(audiobridge->sampling_rate) {
-			case 8000:
-			case 12000:
-			case 16000:
-			case 24000:
-			case 48000:
-				JANUS_LOG(LOG_VERB, "Sampling rate for mixing: %"SCNu32"\n", audiobridge->sampling_rate);
-				break;
-			default:
-				if(room_id_allocated)
-					g_free(room_id_str);
-				janus_audiobridge_room_destroy(audiobridge);
-				janus_mutex_unlock(&rooms_mutex);
-				JANUS_LOG(LOG_ERR, "Unsupported sampling rate %"SCNu32"...\n", audiobridge->sampling_rate);
-				error_code = JANUS_AUDIOBRIDGE_ERROR_UNKNOWN_ERROR;
-				g_snprintf(error_cause, 512, "Unsupported sampling rate %"SCNu32, audiobridge->sampling_rate);
-				janus_audiobridge_room_destroy(audiobridge);
-				goto prepare_response;
-		}
 		audiobridge->room_ssrc = janus_random_uint32();
 		g_atomic_int_set(&audiobridge->record, 0);
 		if(record && json_is_true(record))
 			g_atomic_int_set(&audiobridge->record, 1);
-		if(recfile)
-			audiobridge->record_file = g_strdup(json_string_value(recfile));
+		if(recfile) {
+			/* Make sure the extension is .wav */
+			const char *filename = json_string_value(recfile);
+			if(!janus_audiobridge_check_extension(filename, ".wav")) {
+				janus_mutex_unlock(&rooms_mutex);
+				janus_audiobridge_room_destroy(audiobridge);
+				error_code = JANUS_AUDIOBRIDGE_ERROR_ROOM_EXISTS;
+				JANUS_LOG(LOG_ERR, "Unsupported extension, AudioBridge mixes can only be recorded to .wav\n");
+				g_snprintf(error_cause, 512, "Invalid recording filename");
+				goto prepare_response;
+
+			}
+			audiobridge->record_file = g_strdup(filename);
+		}
 		if(recdir) {
 			/* record_dir comes from the plugin API here (unlike the janus.plugin.audiobridge.jcfg
 			 * path above, which is the operator's own file): do not let it create
@@ -3471,6 +3557,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				JANUS_LOG(LOG_ERR, "Target recording folder '%s' is in protected folder...\n",
 					json_string_value(recdir));
 				janus_mutex_unlock(&rooms_mutex);
+				janus_audiobridge_room_destroy(audiobridge);
 				error_code = JANUS_AUDIOBRIDGE_ERROR_UNKNOWN_ERROR;
 				g_snprintf(error_cause, 512, "Target recording folder is protected");
 				goto prepare_response;
@@ -3482,6 +3569,8 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 			}
 		}
 		audiobridge->recording = NULL;
+		if(lock_record)
+			audiobridge->lock_record = json_is_true(lock_record);
 		if(mjrs && json_is_true(mjrs))
 			audiobridge->mjrs = TRUE;
 		if(mjrsdir)
@@ -3493,8 +3582,9 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 		audiobridge->participants = g_hash_table_new_full(
 			string_ids ? g_str_hash : g_int64_hash, string_ids ? g_str_equal : g_int64_equal,
 			(GDestroyNotify)g_free, (GDestroyNotify)janus_audiobridge_participant_unref);
+		/* Announcements have no session to destroy them, so we do it when we remove them */
 		audiobridge->anncs = g_hash_table_new_full(g_str_hash, g_str_equal,
-			(GDestroyNotify)g_free, (GDestroyNotify)janus_audiobridge_participant_unref);
+			(GDestroyNotify)g_free, (GDestroyNotify)janus_audiobridge_participant_destroy);
 		audiobridge->allowed = g_hash_table_new_full(g_str_hash, g_str_equal, (GDestroyNotify)g_free, NULL);
 		if(allowed != NULL) {
 			/* Populate the "allowed" list as an ACL for people trying to join */
@@ -3632,6 +3722,8 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				janus_config_add(config, c, janus_config_item_create("mjrs", "true"));
 			if(audiobridge->mjrs_dir)
 				janus_config_add(config, c, janus_config_item_create("mjrs_dir", audiobridge->mjrs_dir));
+			if(audiobridge->lock_record)
+				janus_config_add(config, c, janus_config_item_create("lock_record", "true"));
 			if(audiobridge->spatial_audio)
 				janus_config_add(config, c, janus_config_item_create("spatial_audio", "true"));
 			/* Save modified configuration */
@@ -3683,6 +3775,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 		json_t *is_private = json_object_get(root, "new_is_private");
 		json_t *recdir = json_object_get(root, "new_record_dir");
 		json_t *mjrsdir = json_object_get(root, "new_mjrs_dir");
+		json_t *lock_record = json_object_get(root, "new_lock_record");
 		json_t *permanent = json_object_get(root, "permanent");
 		gboolean save = permanent ? json_is_true(permanent) : FALSE;
 		if(save && config == NULL) {
@@ -3756,6 +3849,8 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 			audiobridge->mjrs_dir = new_mjrs_dir;
 			g_free(old_mjrs_dir);
 		}
+		if(lock_record)
+			audiobridge->lock_record = json_is_true(lock_record);
 		if(save) {
 			/* This change is permanent: save to the configuration file too
 			 * FIXME: We should check if anything fails... */
@@ -3817,6 +3912,8 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				janus_config_add(config, c, janus_config_item_create("mjrs", "true"));
 			if(audiobridge->mjrs_dir)
 				janus_config_add(config, c, janus_config_item_create("mjrs_dir", audiobridge->mjrs_dir));
+			if(audiobridge->lock_record)
+				janus_config_add(config, c, janus_config_item_create("lock_record", "true"));
 			if(audiobridge->spatial_audio)
 				janus_config_add(config, c, janus_config_item_create("spatial_audio", "true"));
 			/* Save modified configuration */
@@ -4128,6 +4225,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 			json_object_set_new(rl, "use_limiter", room->use_limiter ? json_true() : json_false());
 			json_object_set_new(rl, "pin_required", room->room_pin ? json_true() : json_false());
 			json_object_set_new(rl, "record", g_atomic_int_get(&room->record) ? json_true() : json_false());
+			json_object_set_new(rl, "lock_record", room->lock_record ? json_true() : json_false());
 			json_object_set_new(rl, "muted", room->muted ? json_true() : json_false());
 			json_object_set_new(rl, "num_participants", json_integer(g_hash_table_size(room->participants)));
 			json_array_append_new(list, rl);
@@ -4920,6 +5018,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				json_object_set_new(pl, "spatial_position", json_integer(p->spatial_position));
 			if(g_atomic_int_get(&p->suspended))
 				json_object_set_new(pl, "suspended", json_true());
+			json_object_set_new(pl, "volume", json_integer(p->volume_gain));
 			json_array_append_new(list, pl);
 		}
 		janus_refcount_decrease(&audiobridge->ref);
@@ -5975,6 +6074,15 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				goto prepare_response;
 			}
 		}
+		gboolean record_locked = FALSE;
+		if(audiobridge->room_secret && audiobridge->lock_record) {
+			JANUS_CHECK_SECRET(audiobridge->room_secret, root, "secret", error_code, error_cause,
+				JANUS_AUDIOBRIDGE_ERROR_MISSING_ELEMENT, JANUS_AUDIOBRIDGE_ERROR_INVALID_ELEMENT, JANUS_AUDIOBRIDGE_ERROR_UNAUTHORIZED);
+			if(error_code != 0) {
+				/* Wrong secret provided, we'll prevent the recording state from being changed */
+				record_locked = TRUE;
+			}
+		}
 		/* Change the suspend status of this participant */
 		gboolean notify_participant = FALSE, recap = FALSE;
 		if(suspend) {
@@ -6003,7 +6111,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				janus_audiobridge_participant_clear_outbuf(participant);
 				/* Should we close the recording? */
 				json_t *stoprec = json_object_get(root, "stop_record");
-				if(stoprec && json_is_true(stoprec)) {
+				if(stoprec && json_is_true(stoprec) && !record_locked) {
 					/* Stop recording (ignore if not recording) */
 					janus_mutex_lock(&participant->rec_mutex);
 					janus_audiobridge_recorder_close(participant);
@@ -6033,7 +6141,7 @@ static json_t *janus_audiobridge_process_synchronous_request(janus_audiobridge_s
 				json_t *record = json_object_get(root, "record");
 				json_t *recfile = json_object_get(root, "filename");
 				janus_mutex_lock(&participant->rec_mutex);
-				if(record && json_is_true(record)) {
+				if(record && json_is_true(record) && !record_locked) {
 					/* Start recording (ignore if recording already) */
 					if(participant->arc != NULL) {
 						JANUS_LOG(LOG_WARN, "Already recording participant's audio (room %s, user %s)\n",
@@ -6407,7 +6515,24 @@ void janus_audiobridge_incoming_rtp(janus_plugin_session *handle, janus_plugin_r
 			jbp.data = (char *)pkt;
 			jbp.len = 0;
 			jbp.span = (participant->codec == JANUS_AUDIOCODEC_OPUS ? 960 : 160);
-			jbp.timestamp = (uint32_t)ntohs(rtp->seq_number) * jbp.span;
+			/* Unwrap the 16-bit sequence number, or when it wraps (~22 minutes at 20ms)
+			 * the timestamp would jump backwards and the jitter buffer would drop packets */
+			uint16_t seq = ntohs(rtp->seq_number);
+			uint32_t ext_seq;
+			if(!participant->jb_seq_init) {
+				participant->jb_seq_init = TRUE;
+				participant->jb_last_seq = seq;
+				participant->jb_ext_seq = seq;
+				ext_seq = seq;
+			} else {
+				int16_t delta = (int16_t)(seq - participant->jb_last_seq);
+				ext_seq = participant->jb_ext_seq + (int32_t)delta;
+				if(delta > 0) {
+					participant->jb_last_seq = seq;
+					participant->jb_ext_seq = ext_seq;
+				}
+			}
+			jbp.timestamp = ext_seq * jbp.span;
 			jitter_buffer_put(participant->jitter, &jbp);
 			janus_mutex_unlock(&participant->qmutex);
 		}
@@ -6831,6 +6956,15 @@ static void *janus_audiobridge_handler(void *data) {
 			json_t *record = json_object_get(root, "record");
 			json_t *recfile = json_object_get(root, "filename");
 			json_t *gen_offer = json_object_get(root, "generate_offer");
+			gboolean record_locked = FALSE;
+			if(audiobridge->room_secret && audiobridge->lock_record) {
+				JANUS_CHECK_SECRET(audiobridge->room_secret, root, "secret", error_code, error_cause,
+					JANUS_AUDIOBRIDGE_ERROR_MISSING_ELEMENT, JANUS_AUDIOBRIDGE_ERROR_INVALID_ELEMENT, JANUS_AUDIOBRIDGE_ERROR_UNAUTHORIZED);
+				if(error_code != 0) {
+					/* Wrong secret provided, we'll prevent the recording state from being changed */
+					record_locked = TRUE;
+				}
+			}
 			int volume = gain ? json_integer_value(gain) : 100;
 			int spatial_position = spatial ? json_integer_value(spatial) : 50;
 			int32_t opus_bitrate = audiobridge->default_bitrate;
@@ -7145,12 +7279,12 @@ static void *janus_audiobridge_handler(void *data) {
 			/* Check if we need to record this participant right away */
 			janus_mutex_lock(&participant->rec_mutex);
 			const char *recording_base = json_string_value(recfile);
-			if(recording_base) {
+			if(recording_base && !record_locked) {
 				g_free(participant->mjr_base);
 				participant->mjr_base = g_strdup(recording_base);
 			}
-			if(audiobridge->mjrs || record) {
-				if(audiobridge->mjrs || json_is_true(record)) {
+			if(audiobridge->mjrs || (record && !record_locked)) {
+				if(audiobridge->mjrs || (json_is_true(record) && !record_locked)) {
 					/* Start recording (ignore if recording already) */
 					if(participant->arc != NULL) {
 						JANUS_LOG(LOG_WARN, "Already recording participant's audio (room %s, user %s)\n",
@@ -7161,7 +7295,7 @@ static void *janus_audiobridge_handler(void *data) {
 						janus_audiobridge_recorder_create(participant);
 						participant->mjr_active = TRUE;
 					}
-				} else {
+				} else if(!audiobridge->mjrs || (record && json_is_false(record) && !record_locked)) {
 					/* Stop recording (ignore if not recording) */
 					janus_audiobridge_recorder_close(participant);
 					participant->mjr_active = FALSE;
@@ -7341,6 +7475,15 @@ static void *janus_audiobridge_handler(void *data) {
 			json_t *gen_offer = json_object_get(root, "generate_offer");
 			json_t *update = json_object_get(root, "update");
 			json_t *rtp = json_object_get(root, "rtp");
+			gboolean record_locked = FALSE;
+			if(participant->room && participant->room->room_secret && participant->room->lock_record) {
+				JANUS_CHECK_SECRET(participant->room->room_secret, root, "secret", error_code, error_cause,
+					JANUS_AUDIOBRIDGE_ERROR_MISSING_ELEMENT, JANUS_AUDIOBRIDGE_ERROR_INVALID_ELEMENT, JANUS_AUDIOBRIDGE_ERROR_UNAUTHORIZED);
+				if(error_code != 0) {
+					/* Wrong secret provided, we'll prevent the recording state from being changed */
+					record_locked = TRUE;
+				}
+			}
 			if(rtp != NULL) {
 				JANUS_VALIDATE_JSON_OBJECT(root, rtp_parameters,
 					error_code, error_cause, TRUE,
@@ -7529,11 +7672,11 @@ static void *janus_audiobridge_handler(void *data) {
 			}
 			janus_mutex_lock(&participant->rec_mutex);
 			const char *recording_base = json_string_value(recfile);
-			if(recording_base) {
+			if(recording_base && !record_locked) {
 				g_free(participant->mjr_base);
 				participant->mjr_base = g_strdup(recording_base);
 			}
-			if(record) {
+			if(record && !record_locked) {
 				if(json_is_true(record)) {
 					/* Start recording (ignore if recording already) */
 					if(participant->arc != NULL) {
@@ -8423,20 +8566,41 @@ error:
 static void janus_audiobridge_rec_add_wav_header(janus_audiobridge_room *audiobridge) {
 	/* Do we need to record the mix? */
 	char filename[255];
+	size_t flen = sizeof(filename);
+	int s = 0;
 	gint64 now = janus_get_real_time();
 	audiobridge->rec_start_time = now;
+	/* Reject relative paths in the directory or filename, the same guard
+	 * src/record.c applies to .mjr recordings: both come from the plugin API */
+	if((audiobridge->record_dir != NULL && strstr(audiobridge->record_dir, "../") != NULL) ||
+			(audiobridge->record_file != NULL && strstr(audiobridge->record_file, "../") != NULL)) {
+		JANUS_LOG(LOG_ERR, "Can't use relative paths in recording filenames\n");
+		g_atomic_int_set(&audiobridge->record, 0);
+		g_atomic_int_set(&audiobridge->wav_header_added, 0);
+		g_free(audiobridge->record_file);
+		audiobridge->record_file = NULL;
+		return;
+	}
 	if(audiobridge->record_file) {
-		g_snprintf(filename, 255, "%s%s%s%s%s",
+		s = g_snprintf(filename, flen, "%s%s%s%s%s",
 			audiobridge->record_dir ? audiobridge->record_dir : "",
 			audiobridge->record_dir ? "/" : "",
 			audiobridge->record_file,
 			rec_tempext ? "." : "", rec_tempext ? rec_tempext : "");
 	} else {
-		g_snprintf(filename, 255, "%s%sjanus-audioroom-%s-%"SCNi64".wav%s%s",
+		s = g_snprintf(filename, flen, "%s%sjanus-audioroom-%s-%"SCNi64".wav%s%s",
 			audiobridge->record_dir ? audiobridge->record_dir : "",
 			audiobridge->record_dir ? "/" : "",
 			audiobridge->room_id_str, now,
 			rec_tempext ? "." : "", rec_tempext ? rec_tempext : "");
+	}
+	if(s >= (int)flen) {
+		JANUS_LOG(LOG_ERR, "Filename too long\n");
+		g_atomic_int_set(&audiobridge->record, 0);
+		g_atomic_int_set(&audiobridge->wav_header_added, 0);
+		g_free(audiobridge->record_file);
+		audiobridge->record_file = NULL;
+		return;
 	}
 	/* Make sure the target is not in a folder the admin protected: this is the
 	 * same check src/record.c (.mjr) and src/text2pcap.c (pcap) already perform
@@ -8502,31 +8666,42 @@ static void janus_audiobridge_update_wav_header(janus_audiobridge_room *audiobri
 	g_atomic_int_set(&audiobridge->wav_header_added, 0);
 
 	char filename[255];
+	size_t flen = sizeof(filename);
+	int s = 0;
 	if(audiobridge->record_file) {
-		g_snprintf(filename, 255, "%s%s%s",
+		s = g_snprintf(filename, flen, "%s%s%s",
 			audiobridge->record_dir ? audiobridge->record_dir : "",
 			audiobridge->record_dir ? "/" : "",
 			audiobridge->record_file);
 	} else {
-		g_snprintf(filename, 255, "%s%sjanus-audioroom-%s-%"SCNi64".wav",
+		s = g_snprintf(filename, flen, "%s%sjanus-audioroom-%s-%"SCNi64".wav",
 			audiobridge->record_dir ? audiobridge->record_dir : "",
 			audiobridge->record_dir ? "/" : "",
 			audiobridge->room_id_str, audiobridge->rec_start_time);
 	}
+	if(s >= (int)flen) {
+		JANUS_LOG(LOG_ERR, "Filename too long\n");
+		return;
+	}
 	if(rec_tempext) {
 		/* We need to rename the file, to remove the temporary extension */
 		char extfilename[255];
+		size_t elen = sizeof(extfilename);
 		if(audiobridge->record_file) {
-			g_snprintf(extfilename, 255, "%s%s%s.%s",
+			s = g_snprintf(extfilename, elen, "%s%s%s.%s",
 				audiobridge->record_dir ? audiobridge->record_dir : "",
 				audiobridge->record_dir ? "/" : "",
 				audiobridge->record_file, rec_tempext);
 		} else {
-			g_snprintf(extfilename, 255, "%s%sjanus-audioroom-%s-%"SCNi64".wav.%s",
+			s = g_snprintf(extfilename, elen, "%s%sjanus-audioroom-%s-%"SCNi64".wav.%s",
 				audiobridge->record_dir ? audiobridge->record_dir : "",
 				audiobridge->record_dir ? "/" : "",
 				audiobridge->room_id_str,
 				audiobridge->rec_start_time, rec_tempext);
+		}
+		if(s >= (int)elen) {
+			JANUS_LOG(LOG_ERR, "Filename too long\n");
+			return;
 		}
 		if(rename(extfilename, filename) != 0) {
 			JANUS_LOG(LOG_ERR, "Error renaming %s to %s...\n", extfilename, filename);
@@ -8561,6 +8736,10 @@ static void *janus_audiobridge_mixer_thread(void *data) {
 	int samples = audiobridge->sampling_rate/50;
 	if(audiobridge->spatial_audio)
 		samples = samples*2;
+#ifdef HAVE_LIBOGG
+	/* Announcements are decoded 20ms at a time, i.e., this many samples per channel */
+	int annc_samples = audiobridge->sampling_rate/50;
+#endif
 	opus_int32 buffer[audiobridge->spatial_audio ? OPUS_SAMPLES*2 : OPUS_SAMPLES],
 		sumBuffer[audiobridge->spatial_audio ? OPUS_SAMPLES*2 : OPUS_SAMPLES];
 	opus_int16 outBuffer[audiobridge->spatial_audio ? OPUS_SAMPLES*2 : OPUS_SAMPLES],
@@ -8859,33 +9038,50 @@ static void *janus_audiobridge_mixer_thread(void *data) {
 					ps = ps->next;
 					continue;
 				}
-				int read = janus_audiobridge_file_read(p->annc, p->decoder, resampled, sizeof(resampled));
+				/* We only mix 20ms of audio per channel at the room sampling rate, so
+				 * that's all we let the decoder write: longer frames fail to decode */
+				int read = janus_audiobridge_file_read(p->annc, p->decoder, resampled, annc_samples);
 				if(read <= 0) {
-					/* Playback over or broken */
-					if(p->annc->started) {
-						/* Send a notification that this announcement is over */
-						JANUS_LOG(LOG_INFO, "[%s] Announcement stopped (%s)\n", audiobridge->room_id_str, p->user_id_str);
-						janus_mutex_lock_nodebug(&audiobridge->mutex);
-						json_t *event = json_object();
-						json_object_set_new(event, "audiobridge", json_string("announcement-stopped"));
-						json_object_set_new(event, "room",
-							string_ids ? json_string(audiobridge->room_id_str) : json_integer(audiobridge->room_id));
-						json_object_set_new(event, "file_id", json_string(p->user_id_str));
-						janus_audiobridge_notify_participants(audiobridge, p, event, TRUE);
-						json_decref(event);
-						/* Also notify event handlers */
-						if(notify_events && gateway->events_is_enabled()) {
-							json_t *info = json_object();
-							json_object_set_new(info, "event", json_string("announcement-stopped"));
-							json_object_set_new(info, "room",
-								string_ids ? json_string(audiobridge->room_id_str) : json_integer(audiobridge->room_id));
-							json_object_set_new(info, "file_id", json_string(p->user_id_str));
-							gateway->notify_event(&janus_audiobridge_plugin, NULL, info);
-						}
-						/* Remove the announcement */
-						g_hash_table_remove(audiobridge->anncs, p->user_id_str);
+					/* Playback over or broken: since the announcement may have been
+					 * stopped in the meantime (e.g., stop_file), we check again here,
+					 * as removing it from the room marks it as destroyed */
+					janus_mutex_lock_nodebug(&audiobridge->mutex);
+					if(g_atomic_int_get(&p->destroyed)) {
 						janus_mutex_unlock_nodebug(&audiobridge->mutex);
+						ps = ps->next;
+						continue;
 					}
+					/* Send a notification that this announcement is over */
+					const char *error = (read < 0 ? janus_audiobridge_file_error(read) : NULL);
+					if(error != NULL) {
+						JANUS_LOG(LOG_WARN, "[%s] Announcement stopped (%s): %s\n",
+							audiobridge->room_id_str, p->user_id_str, error);
+					} else {
+						JANUS_LOG(LOG_INFO, "[%s] Announcement stopped (%s)\n", audiobridge->room_id_str, p->user_id_str);
+					}
+					json_t *event = json_object();
+					json_object_set_new(event, "audiobridge", json_string("announcement-stopped"));
+					json_object_set_new(event, "room",
+						string_ids ? json_string(audiobridge->room_id_str) : json_integer(audiobridge->room_id));
+					json_object_set_new(event, "file_id", json_string(p->user_id_str));
+					if(error != NULL)
+						json_object_set_new(event, "error", json_string(error));
+					janus_audiobridge_notify_participants(audiobridge, p, event, TRUE);
+					json_decref(event);
+					/* Also notify event handlers */
+					if(notify_events && gateway->events_is_enabled()) {
+						json_t *info = json_object();
+						json_object_set_new(info, "event", json_string("announcement-stopped"));
+						json_object_set_new(info, "room",
+							string_ids ? json_string(audiobridge->room_id_str) : json_integer(audiobridge->room_id));
+						json_object_set_new(info, "file_id", json_string(p->user_id_str));
+						if(error != NULL)
+							json_object_set_new(info, "error", json_string(error));
+						gateway->notify_event(&janus_audiobridge_plugin, NULL, info);
+					}
+					/* Remove the announcement */
+					g_hash_table_remove(audiobridge->anncs, p->user_id_str);
+					janus_mutex_unlock_nodebug(&audiobridge->mutex);
 					ps = ps->next;
 					continue;
 				}
@@ -9304,6 +9500,10 @@ static void *janus_audiobridge_participant_thread(void *data) {
 						}
 						int32_t output_samples = 0;
 						opus_decoder_ctl(participant->decoder, OPUS_GET_LAST_PACKET_DURATION(&output_samples));
+						/* A freshly created decoder (e.g., after a "resetdecoder" request) has
+						 * no last packet duration yet: opus_decode() would fail with OPUS_BAD_ARG */
+						if(output_samples <= 0)
+							output_samples = participant->sampling_rate ? (int32_t)participant->sampling_rate/50 : OPUS_SAMPLES;
 						/* Allocate a fake packet we can queue */
 						pkt = g_malloc(sizeof(janus_audiobridge_rtp_relay_packet));
 						pkt->data = g_malloc0(BUFFER_SAMPLES * sizeof(opus_int16));
@@ -9327,7 +9527,9 @@ static void *janus_audiobridge_participant_thread(void *data) {
 							JANUS_LOG(LOG_ERR, "[Opus] Ops! got an error decoding the Opus frame: %d (%s)\n", pkt->length, opus_strerror(pkt->length));
 							g_free(pkt->data);
 							g_free(pkt);
-							break;
+							/* Don't break here, or we'd kill the participant thread (and so both
+							 * decoding and encoding for this participant): just skip the frame */
+							continue;
 						} else if(pkt->length == 0) {
 							/* Empty packet => buffer is all zeroes (g_malloc0) => it's silence */
 							pkt->silence = TRUE;
@@ -9382,6 +9584,8 @@ static void *janus_audiobridge_participant_thread(void *data) {
 							janus_mutex_unlock(&participant->decoding_mutex);
 							janus_audiobridge_buffer_packet_destroy(bpkt);
 							bpkt = NULL;
+							g_free(pkt->data);
+							g_free(pkt);
 							break;
 						}
 						pkt->length = opus_decode(participant->decoder, payload, plen, (opus_int16 *)pkt->data, BUFFER_SAMPLES, 0);
